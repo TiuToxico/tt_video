@@ -1,11 +1,11 @@
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Twitch DUI Player</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>TT Twitch DUI Bridge</title>
     <style>
-        html, body {
+        html, body, #player {
             width: 100%;
             height: 100%;
             margin: 0;
@@ -15,54 +15,185 @@
         }
 
         iframe {
-            width: 100vw;
-            height: 100vh;
-            border: 0;
+            width: 100% !important;
+            height: 100% !important;
+            border: 0 !important;
             display: block;
             background: #000;
+        }
+
+        #tt-volume-hint {
+            position: fixed;
+            right: 18px;
+            bottom: 14px;
+            z-index: 9999;
+            padding: 8px 12px;
+            border-radius: 999px;
+            background: rgba(0, 0, 0, 0.58);
+            color: rgba(255, 255, 255, 0.88);
+            font-family: Arial, Helvetica, sans-serif;
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: 0.02em;
+            pointer-events: none;
+            opacity: 0;
+            transform: translateY(6px);
+            transition: opacity 180ms ease, transform 180ms ease;
+        }
+
+        #tt-volume-hint.show {
+            opacity: 1;
+            transform: translateY(0);
         }
     </style>
 </head>
 <body>
-    <iframe
-        id="player"
-        allow="autoplay; fullscreen"
-        allowfullscreen>
-    </iframe>
+    <div id="player"></div>
+    <div id="tt-volume-hint">Volume 0%</div>
 
+    <script src="https://player.twitch.tv/js/embed/v1.js"></script>
     <script>
-        const params = new URLSearchParams(window.location.search);
+        const params = new URLSearchParams(window.location.search)
+        const type = (params.get('type') || 'channel').toLowerCase()
+        const parent = window.location.hostname
+        const autoplay = params.get('autoplay') !== '0'
+        const muted = params.get('muted') !== '0'
+        const initialVolume = Math.max(0, Math.min(1, Number(params.get('volume') || 0)))
 
-        const type = params.get("type") || "channel";
-        const channel = params.get("channel") || "";
-        const video = params.get("video") || "";
-        const clip = params.get("clip") || "";
+        const hint = document.getElementById('tt-volume-hint')
+        let hintTimer = null
 
-        const autoplay = params.get("autoplay") !== "0";
-        const muted = params.get("muted") !== "0";
-        const volume = params.get("volume") || "0.5";
+        function showVolumeHint(volume) {
+            const percent = Math.round(Math.max(0, Math.min(1, Number(volume || 0))) * 100)
+            hint.textContent = 'Volume ' + percent + '%'
+            hint.classList.add('show')
 
-        // Esse é o detalhe importante:
-        // no GitHub Pages, isso vai virar algo como:
-        // seuusuario.github.io
-        const parent = window.location.hostname;
-
-        let src = "https://player.twitch.tv/?";
-
-        if (type === "video" && video) {
-            src += "video=" + encodeURIComponent(video);
-        } else if (type === "clip" && clip) {
-            src += "clip=" + encodeURIComponent(clip);
-        } else {
-            src += "channel=" + encodeURIComponent(channel);
+            clearTimeout(hintTimer)
+            hintTimer = setTimeout(() => {
+                hint.classList.remove('show')
+            }, 1200)
         }
 
-        src += "&parent=" + encodeURIComponent(parent);
-        src += "&autoplay=" + (autoplay ? "true" : "false");
-        src += "&muted=" + (muted ? "true" : "false");
-        src += "&volume=" + encodeURIComponent(volume);
+        const options = {
+            width: '100%',
+            height: '100%',
+            parent: [parent],
+            autoplay,
+            muted,
+            controls: false
+        }
 
-        document.getElementById("player").src = src;
+        if (type === 'video') {
+            options.video = params.get('video') || ''
+        } else if (type === 'clip') {
+            options.clip = params.get('clip') || ''
+        } else if (type === 'collection') {
+            options.collection = params.get('collection') || ''
+        } else {
+            options.channel = params.get('channel') || ''
+        }
+
+        let player = null
+        let ready = false
+        const pending = []
+
+        function clampVolume(value) {
+            return Math.max(0, Math.min(1, Number(value || 0)))
+        }
+
+        function applyVolume(volume, forceUnmute = true) {
+            if (!player) return
+
+            const safeVolume = clampVolume(volume)
+
+            try { player.setVolume(safeVolume) } catch (e) {}
+
+            if (forceUnmute) {
+                try { player.setMuted(safeVolume <= 0) } catch (e) {}
+            }
+
+            showVolumeHint(safeVolume)
+        }
+
+        function parseMessageData(raw) {
+            if (!raw) return {}
+
+            if (typeof raw === 'string') {
+                try {
+                    return JSON.parse(raw)
+                } catch (e) {
+                    return {}
+                }
+            }
+
+            return raw
+        }
+
+        function runCommand(data) {
+            if (!player) {
+                pending.push(data)
+                return
+            }
+
+            try {
+                if (data.command === 'play') {
+                    const volume = typeof data.volume === 'number' ? data.volume : initialVolume
+                    if (typeof data.muted === 'boolean') {
+                        player.setMuted(data.muted)
+                    }
+                    applyVolume(volume, data.forceUnmute !== false)
+                    player.play()
+                } else if (data.command === 'pause') {
+                    player.pause()
+                } else if (data.command === 'stop') {
+                    player.pause()
+                } else if (data.command === 'seek' && typeof data.time === 'number') {
+                    player.seek(data.time)
+                } else if (data.command === 'volume') {
+                    applyVolume(data.volume, data.forceUnmute !== false)
+                }
+            } catch (e) {}
+        }
+
+        function flushPending() {
+            while (pending.length) {
+                runCommand(pending.shift())
+            }
+        }
+
+        function boot() {
+            if (!window.Twitch || !window.Twitch.Player) {
+                setTimeout(boot, 250)
+                return
+            }
+
+            player = new Twitch.Player('player', options)
+
+            player.addEventListener(Twitch.Player.READY, () => {
+                ready = true
+
+                try { player.setMuted(muted) } catch (e) {}
+                try { player.setVolume(initialVolume) } catch (e) {}
+
+                if (autoplay) {
+                    try { player.play() } catch (e) {}
+                }
+
+                flushPending()
+            })
+
+            player.addEventListener(Twitch.Player.PLAYING, () => {
+                flushPending()
+            })
+        }
+
+        window.addEventListener('message', (event) => {
+            const data = parseMessageData(event.data)
+            if (data.type !== 'tt-twitch-control') return
+            runCommand(data)
+        })
+
+        boot()
     </script>
 </body>
 </html>
