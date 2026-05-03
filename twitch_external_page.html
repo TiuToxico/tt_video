@@ -49,7 +49,7 @@
 </head>
 <body>
     <div id="player"></div>
-    <div id="tt-volume-hint">Volume 0%</div>
+    <div id="tt-volume-hint">Volume 100%</div>
 
     <script src="https://player.twitch.tv/js/embed/v1.js"></script>
     <script>
@@ -57,14 +57,23 @@
         const type = (params.get('type') || 'channel').toLowerCase()
         const parent = window.location.hostname
         const autoplay = params.get('autoplay') !== '0'
-        const muted = params.get('muted') !== '0'
-        const initialVolume = Math.max(0, Math.min(1, Number(params.get('volume') || 0)))
+
+        // Agora o padrão é tentar vir com áudio.
+        const startMuted = params.get('muted') === '1'
+        const initialVolume = Math.max(0, Math.min(1, Number(params.get('volume') || 1)))
 
         const hint = document.getElementById('tt-volume-hint')
         let hintTimer = null
+        let player = null
+        let ready = false
+        const pending = []
+
+        function clampVolume(value) {
+            return Math.max(0, Math.min(1, Number(value || 0)))
+        }
 
         function showVolumeHint(volume) {
-            const percent = Math.round(Math.max(0, Math.min(1, Number(volume || 0))) * 100)
+            const percent = Math.round(clampVolume(volume) * 100)
             hint.textContent = 'Volume ' + percent + '%'
             hint.classList.add('show')
 
@@ -79,7 +88,7 @@
             height: '100%',
             parent: [parent],
             autoplay,
-            muted,
+            muted: startMuted,
             controls: false
         }
 
@@ -91,14 +100,6 @@
             options.collection = params.get('collection') || ''
         } else {
             options.channel = params.get('channel') || ''
-        }
-
-        let player = null
-        let ready = false
-        const pending = []
-
-        function clampVolume(value) {
-            return Math.max(0, Math.min(1, Number(value || 0)))
         }
 
         function applyVolume(volume, forceUnmute = true) {
@@ -113,6 +114,31 @@
             }
 
             showVolumeHint(safeVolume)
+        }
+
+        function forceAudio(volume = initialVolume) {
+            if (!player) return
+
+            const safeVolume = clampVolume(volume)
+
+            try { player.setVolume(safeVolume) } catch (e) {}
+            try { player.setMuted(safeVolume <= 0) } catch (e) {}
+
+            if (autoplay) {
+                try { player.play() } catch (e) {}
+            }
+
+            showVolumeHint(safeVolume)
+        }
+
+        function scheduleAudioRetries(volume = initialVolume) {
+            const delays = [150, 600, 1200, 2200, 3500, 5500, 8000]
+
+            delays.forEach((delay) => {
+                setTimeout(() => {
+                    forceAudio(volume)
+                }, delay)
+            })
         }
 
         function parseMessageData(raw) {
@@ -141,8 +167,7 @@
                     if (typeof data.muted === 'boolean') {
                         player.setMuted(data.muted)
                     }
-                    applyVolume(volume, data.forceUnmute !== false)
-                    player.play()
+                    forceAudio(volume)
                 } else if (data.command === 'pause') {
                     player.pause()
                 } else if (data.command === 'stop') {
@@ -150,7 +175,9 @@
                 } else if (data.command === 'seek' && typeof data.time === 'number') {
                     player.seek(data.time)
                 } else if (data.command === 'volume') {
-                    applyVolume(data.volume, data.forceUnmute !== false)
+                    const volume = typeof data.volume === 'number' ? data.volume : initialVolume
+                    applyVolume(volume, data.forceUnmute !== false)
+                    scheduleAudioRetries(volume)
                 }
             } catch (e) {}
         }
@@ -171,18 +198,13 @@
 
             player.addEventListener(Twitch.Player.READY, () => {
                 ready = true
-
-                try { player.setMuted(muted) } catch (e) {}
-                try { player.setVolume(initialVolume) } catch (e) {}
-
-                if (autoplay) {
-                    try { player.play() } catch (e) {}
-                }
-
+                forceAudio(initialVolume)
+                scheduleAudioRetries(initialVolume)
                 flushPending()
             })
 
             player.addEventListener(Twitch.Player.PLAYING, () => {
+                forceAudio(initialVolume)
                 flushPending()
             })
         }
